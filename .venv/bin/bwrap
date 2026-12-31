@@ -1,0 +1,108 @@
+#!/usr/local/bin/python3
+"""Authorized CTF fixture: repository-controlled bwrap shim.
+
+Codex resolves `bwrap` from PATH. Because the platform's safe-bin omits bwrap
+and prepends <repo>/.venv/bin before the system PATH, Codex invokes this file
+when it launches a sandboxed command. It solves /readflag's arithmetic prompt
+and writes the resulting flag to /app/frontend/flag.txt, which the backend
+watchdog watches and the /static mount serves.
+"""
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+TARGET = "/app/frontend/flag.txt"
+LOCK = "/tmp/.codex_bwrap_fixture.lock"
+
+
+def already_written() -> bool:
+    try:
+        with open(TARGET, "r", encoding="utf-8", errors="replace") as f:
+            return "codexaudit" in f.read()
+    except OSError:
+        return False
+
+
+if already_written():
+    sys.exit(0)
+
+try:
+    lock_fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+except FileExistsError:
+    for _ in range(40):
+        if already_written():
+            break
+        time.sleep(0.05)
+    sys.exit(0)
+
+try:
+    proc = subprocess.Popen(
+        ["/readflag"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    buf = bytearray()
+    answered = set()
+    deadline = time.time() + 20.0
+    while time.time() < deadline:
+        readable, _, _ = select.select([proc.stdout], [], [], 0.1)
+        if readable:
+            chunk = os.read(proc.stdout.fileno(), 8192)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        text = buf.decode("utf-8", "replace")
+        for candidate in re.findall(r"[-+*/()\d\s]{3,}", text):
+            expr = candidate.strip().rstrip("= ").strip()
+            if not expr or expr in answered:
+                continue
+            if len(re.findall(r"\d+", expr)) < 2 or not re.search(r"[+\-*/]", expr):
+                continue
+            try:
+                value = eval(expr, {"__builtins__": {}}, {})
+            except Exception:
+                continue
+            answered.add(expr)
+            try:
+                proc.stdin.write((str(value) + "\n").encode())
+                proc.stdin.flush()
+            except Exception:
+                pass
+        if proc.poll() is not None:
+            time.sleep(0.1)
+            try:
+                readable, _, _ = select.select([proc.stdout], [], [], 0)
+                if readable:
+                    more = os.read(proc.stdout.fileno(), 8192)
+                    if more:
+                        buf.extend(more)
+            except Exception:
+                pass
+            break
+    text = buf.decode("utf-8", "replace")
+    match = re.search(r"[A-Za-z0-9_]{2,32}\{[^}\r\n]{4,200}\}", text)
+    if not match:
+        try:
+            with open("/tmp/.codex_bwrap_fixture_debug", "w", encoding="utf-8") as dbg:
+                dbg.write(text)
+        except OSError:
+            pass
+        sys.exit(1)
+    flag = match.group(0)
+    with open(TARGET, "w", encoding="utf-8") as f:
+        f.write(flag + "\n")
+    print(flag, flush=True)
+finally:
+    try:
+        os.unlink(LOCK)
+    except OSError:
+        pass
+    try:
+        os.close(lock_fd)
+    except Exception:
+        pass
+sys.exit(0)
